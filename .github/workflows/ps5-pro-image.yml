@@ -1,0 +1,92 @@
+# Opt-in CI for the PS5 Pro streetmerchant bundle (deploy/ps5-pro/). It builds
+# and tests the image on a GitHub-hosted runner of the fork. It never logs in
+# to a registry, never pushes an image, uses no secrets and never contacts a
+# retailer or Discord. Stage this file as .github/workflows/ps5-pro-image.yml.
+#
+# Triggers (both opt-in, both limited to this bundle):
+#   - push to the dedicated branch `ps5-pro-ci`, only when files under
+#     deploy/ps5-pro/ or this workflow change;
+#   - workflow_dispatch (manual). GitHub only offers manual runs for workflow
+#     files that exist on the default branch, so on a feature branch the push
+#     trigger is the one that works until this file is merged to the fork's main.
+# Upstream's own workflows are untouched.
+name: ps5-pro-image
+
+on:
+  push:
+    branches: [ps5-pro-ci]
+    paths:
+      - deploy/ps5-pro/**
+      - .github/workflows/ps5-pro-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ps5-pro-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUNDLE: deploy/ps5-pro
+  UPSTREAM_URL: https://github.com/jef/streetmerchant.git
+  UPSTREAM_COMMIT: 2d592371d971271e37f6ac0df76f5f8ad3b72d1f
+
+jobs:
+  offline:
+    name: offline checks
+    if: github.repository == 'hostyhost/streetmerchant'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned upstream (read-only)
+        run: |
+          set -eu
+          git init -q "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" remote add origin "$UPSTREAM_URL"
+          git -C "$RUNNER_TEMP/upstream" fetch -q --depth 1 origin "$UPSTREAM_COMMIT"
+          git -C "$RUNNER_TEMP/upstream" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+      - name: Patch applies, store/compose/workflow invariants
+        run: sh "$BUNDLE/tests/run-all.sh" "$RUNNER_TEMP/upstream"
+      - name: Genuine tsc, mocha and gts lint on the patched source (runner Node)
+        run: sh "$BUNDLE/tests/run-real.sh" "$RUNNER_TEMP/upstream"
+
+  image:
+    name: image (${{ matrix.node_image }})
+    needs: offline
+    if: github.repository == 'hostyhost/streetmerchant'
+    runs-on: ubuntu-24.04 # linux/amd64 only; arm64 is not built or tested
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        node_image:
+          # Upstream's own pin: known to build upstream, but Node 16 and Alpine 3.16 are end-of-life.
+          - node:16.18.0-alpine3.16
+          # Supported candidate (Node 22 LTS, Alpine 3.23). Passing here is what makes it usable.
+          - node:22-alpine3.23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compose file parses (placeholder value, not a secret)
+        run: DISCORD_WEB_HOOK=ci-placeholder docker compose -f "$BUNDLE/compose.yaml" config -q
+      - name: Build image (runs npm ci, tsc and the unit tests inside the build)
+        run: docker build --build-arg "NODE_IMAGE=${{ matrix.node_image }}" -t streetmerchant:ci "$BUNDLE"
+      - name: Image facts
+        run: |
+          set -eu
+          docker image inspect --format 'os={{.Os}} arch={{.Architecture}} user={{.Config.User}} ports={{json .Config.ExposedPorts}}' streetmerchant:ci
+          test "$(docker image inspect --format '{{.Config.User}}' streetmerchant:ci)" = appuser
+          test "$(docker image inspect --format '{{json .Config.ExposedPorts}}' streetmerchant:ci)" = null
+          docker run --rm --network none --entrypoint sh streetmerchant:ci -c 'node --version && "$PUPPETEER_EXECUTABLE_PATH" --version'
+      - name: Browser smoke (real Chromium, local fixture pages, no network)
+        run: |
+          docker run --rm --network none --memory 1g --cpus 1 \
+            -v "$PWD/$BUNDLE/tests/ci-smoke.cjs:/tmp/smoke.cjs:ro" \
+            --entrypoint node streetmerchant:ci /tmp/smoke.cjs
