@@ -1,0 +1,55 @@
+# streetmerchant: PS5 Pro 2 TB monitor, Discord alerts only.
+# Image is the locally built streetmerchant:latest (see README.md); it is never pulled.
+# No ports are published and WEB_PORT is unset: upstream's web UI has no auth and
+# can edit settings / restart the bot, so it is intentionally not exposed.
+# The only operator secret is DISCORD_WEB_HOOK (supply via the environment, not this file).
+name: streetmerchant
+
+services:
+  streetmerchant:
+    image: streetmerchant:latest
+    pull_policy: never
+    container_name: streetmerchant
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    environment:
+      # Alerts: single Discord webhook, passed through from the operator environment.
+      DISCORD_WEB_HOOK: ${DISCORD_WEB_HOOK}
+
+      # Scope: PS5 Pro only. Regular PS5 / other series are filtered out.
+      SHOW_ONLY_SERIES: sonyps5pro
+      # Ceiling in USD before tax/shipping. 0/unset would make every alert fail closed.
+      MAX_PRICE_SERIES_SONYPS5PRO: "899.99"
+
+      # All six stores, name:minSleepMs:maxSleepMs. playstation and gamestop are
+      # checked every 10-15 min. The other four have a disabled, never-fetched
+      # link (see patch), so their 60 min timer only wakes and does nothing.
+      STORES: playstation:600000:900000,gamestop:600000:900000,bestbuy:3600000:3600000,amazon:3600000:3600000,target:3600000:3600000,walmart:3600000:3600000
+      PAGE_SLEEP_MIN: "600000"
+      PAGE_SLEEP_MAX: "900000"
+
+      # Load / politeness limits.
+      LOOKUP_THREADS: "1"
+      LOW_BANDWIDTH: "true"
+      PAGE_TIMEOUT: "45000"
+      PAGE_BACKOFF_MIN: "300000"
+      PAGE_BACKOFF_MAX: "3600000"
+      IN_STOCK_WAIT_TIME: "1800"
+      RESTART_TIME: "21600000"
+
+      # Safety: never act on a page.
+      AUTO_ADD_TO_CART: "false"
+      OPEN_BROWSER: "false"
+      SCREENSHOT: "false"
+      HEADLESS: "true"
+      LOG_LEVEL: info

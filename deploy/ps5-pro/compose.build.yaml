@@ -1,0 +1,7 @@
+# Build-only override: docker compose -f compose.yaml -f compose.build.yaml build
+# Not part of the deployed stack definition.
+services:
+  streetmerchant:
+    build:
+      context: .
+      dockerfile: Dockerfile

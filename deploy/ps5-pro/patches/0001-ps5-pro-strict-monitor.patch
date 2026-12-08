@@ -1,0 +1,2033 @@
+diff --git a/src/config.ts b/src/config.ts
+index 7dac3cf..5d8a427 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -286,6 +286,7 @@ const notifications = {
+       sf: envOrArray(process.env.DISCORD_NOTIFY_GROUP_CORSAIR_SF),
+       sonyps5c: envOrArray(process.env.DISCORD_NOTIFY_GROUP_SONYPS5C),
+       sonyps5de: envOrArray(process.env.DISCORD_NOTIFY_GROUP_SONYPS5DE),
++      sonyps5pro: envOrArray(process.env.DISCORD_NOTIFY_GROUP_SONYPS5PRO),
+       switch2: envOrArray(process.env.DISCORD_NOTIFY_GROUP_SWITCH2),
+       'test:series': envOrArray(process.env.DISCORD_NOTIFY_GROUP_TEST),
+       xboxss: envOrArray(process.env.DISCORD_NOTIFY_GROUP_XBOXSS),
+@@ -511,6 +512,7 @@ const store = {
+       sf: envOrNumber(process.env.MAX_PRICE_SERIES_CORSAIR_SF),
+       sonyps5c: envOrNumber(process.env.MAX_PRICE_SERIES_SONYPS5C),
+       sonyps5de: envOrNumber(process.env.MAX_PRICE_SERIES_SONYPS5DE),
++      sonyps5pro: envOrNumber(process.env.MAX_PRICE_SERIES_SONYPS5PRO),
+       switch2: envOrNumber(process.env.MAX_PRICE_SERIES_SWITCH2),
+       'test:series': envOrNumber(process.env.MAX_PRICE_SERIES_TEST),
+       'udm-pro': envOrNumber(process.env.MAX_PRICE_SERIES_UDM_PRO),
+diff --git a/src/store/lookup.ts b/src/store/lookup.ts
+index bc45662..ec4e8b4 100644
+--- a/src/store/lookup.ts
++++ b/src/store/lookup.ts
+@@ -9,6 +9,8 @@ import {
+ import {Link, Store, getStores} from './model';
+ import {Print, logger} from '../logger';
+ import {Selector, getPrice, pageIncludesLabels} from './includes-labels';
++import {StrictOfferResult} from './strict-offer';
++import {evaluateStrictPage} from './strict-page';
+ import {
+   closePage,
+   delay,
+@@ -34,6 +36,9 @@ const inStock: Record<string, boolean> = {};
+ 
+ const linkBuilderLastRunTimes: Record<string, number> = {};
+ 
++/** Reported for a bot-challenge page so the store's 403 backoff applies. */
++const STRICT_CHALLENGE_STATUS = 403;
++
+ function shuffleArray<T>(items: T[]): T[] {
+   const shuffled = [...items];
+   for (let i = shuffled.length - 1; i > 0; i--) {
+@@ -228,7 +233,7 @@ async function processLink(browser: Browser, store: Store, link: Link) {
+     }
+   });
+ 
+-  if (store.captchaDeterrent) {
++  if (store.captchaDeterrent && !link.strictOffer) {
+     await runCaptchaDeterrent(browser, store, page);
+   }
+ 
+@@ -308,7 +313,9 @@ async function lookup(browser: Browser, store: Store) {
+     }
+   }
+ 
+-  const baseLinks = store.links.filter(link => filterStoreLink(link));
++  const baseLinks = store.links.filter(
++    link => filterStoreLink(link) && !link.disabledReason
++  );
+   const links = config.page.randomizeLookupOrder
+     ? shuffleArray(baseLinks)
+     : baseLinks;
+@@ -360,7 +367,16 @@ async function lookupIem(
+     return statusCode;
+   }
+ 
+-  if (await isItemInStock(store, page, link)) {
++  const strict = link.strictOffer
++    ? await checkStrictOffer(store, page, link)
++    : undefined;
++  if (strict?.challenge) {
++    // Same signal as a 403 on the store's backoffStatusCodes: wait, never retry.
++    markStatusResult(store.name, link, 'error');
++    return STRICT_CHALLENGE_STATUS;
++  }
++
++  if (strict ? strict.ok : await isItemInStock(store, page, link)) {
+     markStatusResult(store.name, link, 'in_stock');
+     const givenUrl =
+       link.cartUrl && config.store.autoAddToCart ? link.cartUrl : link.url;
+@@ -419,7 +435,7 @@ async function handleResponse(
+   if (!isStatusCodeInRange(statusCode, successStatusCodes)) {
+     if (statusCode === 429) {
+       logger.warn(Print.rateLimit(link, store, true));
+-    } else if (statusCode === 503) {
++    } else if (statusCode === 503 && !link.strictOffer) {
+       if (await checkIsCloudflare(store, page, link)) {
+         if (recursionDepth > 4) {
+           logger.warn(Print.recursionLimit(link, store, true));
+@@ -468,6 +484,34 @@ async function checkIsCloudflare(store: Store, page: Page, link: Link) {
+   return false;
+ }
+ 
++async function checkStrictOffer(
++  store: Store,
++  page: Page,
++  link: Link
++): Promise<StrictOfferResult> {
++  const result = evaluateStrictPage(
++    {
++      html: await page.content(),
++      linkUrl: link.url,
++      maxPrice: config.store.maxPrice.series[link.series],
++      pageUrl: page.url(),
++    },
++    link.strictOffer ?? {}
++  );
++  link.price = result.price;
++
++  if (!result.ok) {
++    const message = `✖ [${store.name}] ${link.brand} ${link.series} ${link.model} :: ${result.reason}`;
++    if (result.redirected || result.challenge) {
++      logger.warn(message);
++    } else {
++      logger.info(message);
++    }
++  }
++
++  return result;
++}
++
+ async function isItemInStock(
+   store: Store,
+   page: Page,
+diff --git a/src/store/model/amazon.ts b/src/store/model/amazon.ts
+index c825f8c..c24fda4 100644
+--- a/src/store/model/amazon.ts
++++ b/src/store/model/amazon.ts
+@@ -37,6 +37,14 @@ export const Amazon: Store = {
+     },
+   },
+   links: [
++    {
++      brand: 'sony',
++      disabledReason:
++        'unverified: marketplace page, no verified signal that the buy box is sold by Amazon.com',
++      model: 'ps5 pro',
++      series: 'sonyps5pro',
++      url: 'https://www.amazon.com/dp/B0FTMY4YZ2',
++    },
+     {
+       brand: 'test:brand',
+       cartUrl:
+diff --git a/src/store/model/bestbuy.ts b/src/store/model/bestbuy.ts
+index c31fce4..69e4787 100644
+--- a/src/store/model/bestbuy.ts
++++ b/src/store/model/bestbuy.ts
+@@ -17,6 +17,14 @@ export const BestBuy: Store = {
+     },
+   },
+   links: [
++    {
++      brand: 'sony',
++      disabledReason:
++        'unverified: page timed out when checked, no trustworthy price or availability signal',
++      model: 'ps5 pro',
++      series: 'sonyps5pro',
++      url: 'https://www.bestbuy.com/product/sony-playstation-5-pro-console-2tb/6601524',
++    },
+     {
+       brand: 'test:brand',
+       model: 'test:model',
+diff --git a/src/store/model/gamestop.ts b/src/store/model/gamestop.ts
+index 1cebfdc..1c45a79 100644
+--- a/src/store/model/gamestop.ts
++++ b/src/store/model/gamestop.ts
+@@ -1,6 +1,7 @@
+ import {Store} from './store';
+ 
+ export const Gamestop: Store = {
++  backoffStatusCodes: [403, 429, 503],
+   currency: '$',
+   labels: {
+     inStock: [
+@@ -23,6 +24,18 @@ export const Gamestop: Store = {
+     },
+   },
+   links: [
++    {
++      brand: 'sony',
++      model: 'ps5 pro',
++      series: 'sonyps5pro',
++      strictOffer: {
++        offerSku: '416188',
++        priceCap: 899.99,
++        requireNew: true,
++        seller: 'GameStop',
++      },
++      url: 'https://www.gamestop.com/consoles-hardware/playstation-5/consoles/products/sony-playstation-5-pro-console-2tb/416188.html',
++    },
+     {
+       brand: 'test:brand',
+       model: 'test:model',
+diff --git a/src/store/model/index.ts b/src/store/model/index.ts
+index a7a412d..aa21b7a 100644
+--- a/src/store/model/index.ts
++++ b/src/store/model/index.ts
+@@ -397,6 +397,7 @@ function printConfig() {
+   }
+ 
+   if (config.store.stores.length > 0) {
++    warnDisabledLinks();
+     const stores = darkenEmptyStores();
+     logger.info(`ℹ selected stores: ${stores.names.join(', ')}`);
+ 
+@@ -429,6 +430,19 @@ function darkenEmptyStores(): {names: string[]; anyExcluded: boolean} {
+   return {names, anyExcluded};
+ }
+ 
++function warnDisabledLinks() {
++  for (const selected of config.store.stores) {
++    for (const link of storeList.get(selected.name)?.links ?? []) {
++      const selectedSeries = config.store.showOnlySeries.includes(link.series);
++      if (link.disabledReason && selectedSeries) {
++        logger.warn(
++          `⚠ [${selected.name}] ${link.series} link DISABLED, never fetched: ${link.disabledReason}`
++        );
++      }
++    }
++  }
++}
++
+ function warnIfStoreDeprecated(store: Store) {
+   switch (store.name) {
+     case 'evga':
+diff --git a/src/store/model/playstation.ts b/src/store/model/playstation.ts
+index 5086c2a..9fac113 100644
+--- a/src/store/model/playstation.ts
++++ b/src/store/model/playstation.ts
+@@ -2,6 +2,7 @@ import {Store} from './store';
+ import fetch from 'node-fetch';
+ 
+ export const PlayStation: Store = {
++  backoffStatusCodes: [403, 429, 503],
+   currency: '$',
+   labels: {
+     inStock: [
+@@ -20,6 +21,13 @@ export const PlayStation: Store = {
+     },
+   },
+   links: [
++    {
++      brand: 'sony',
++      model: 'ps5 pro',
++      series: 'sonyps5pro',
++      strictOffer: {format: 'sony-direct', priceCap: 899.99, sku: '1000050805'},
++      url: 'https://direct.playstation.com/en-us/buy-consoles/playstation5-pro-console',
++    },
+     {
+       brand: 'test:brand',
+       itemNumber: '3005715',
+diff --git a/src/store/model/store.ts b/src/store/model/store.ts
+index 46c746e..ff64f8d 100644
+--- a/src/store/model/store.ts
++++ b/src/store/model/store.ts
+@@ -89,6 +89,7 @@ export type Series =
+   | 'sf'
+   | 'sonyps5c'
+   | 'sonyps5de'
++  | 'sonyps5pro'
+   | 'switch2'
+   | 'udm-pro'
+   | 'udm-us'
+@@ -246,6 +247,7 @@ export type Model =
+   | 'prime'
+   | 'ps5 console'
+   | 'ps5 digital'
++  | 'ps5 pro'
+   | 'pulse oc'
+   | 'pulse'
+   | 'qick ultra'
+@@ -338,9 +340,32 @@ export type Model =
+   | 'xlr8'
+   | 'xtreme';
+ 
++/**
++ * Identity a page's offer must match before a link may alert.
++ * `format` picks the extractor: schema.org JSON-LD (default) or the exact
++ * microdata layout of direct.playstation.com. `sku` must equal the Product
++ * sku. `offerSku` selects the one JSON-LD Offer carrying that sku (for pages
++ * whose Product has no sku). `seller` must equal the offer seller name and
++ * `requireNew` demands an explicit NewCondition. `priceCap` is a hard USD
++ * ceiling that applies even if the configured max price is higher.
++ */
++export type StrictOffer = {
++  format?: 'json-ld' | 'sony-direct';
++  offerSku?: string;
++  priceCap?: number;
++  requireNew?: boolean;
++  seller?: string;
++  sku?: string;
++};
++
+ export type Link = {
+   brand: Brand;
+   cartUrl?: string;
++  /**
++   * Link is listed but never fetched; the reason is logged at startup. Used
++   * where no trustworthy price, seller or availability signal is verified.
++   */
++  disabledReason?: string;
+   itemNumber?: string;
+   labels?: Labels;
+   model: Model;
+@@ -348,6 +373,13 @@ export type Link = {
+   price?: number | null;
+   series: Series;
+   screenshot?: string;
++  /**
++   * Alert only when the page's structured data (schema.org JSON-LD, or the
++   * exact Sony Direct microdata) proves one in-stock USD offer for the exact
++   * product at or under the series max price; skips label scraping and the
++   * captcha deterrent for this link.
++   */
++  strictOffer?: StrictOffer;
+   url: string;
+ };
+ 
+diff --git a/src/store/model/target.ts b/src/store/model/target.ts
+index 2833a52..4f1d37f 100644
+--- a/src/store/model/target.ts
++++ b/src/store/model/target.ts
+@@ -18,6 +18,14 @@ export const Target: Store = {
+     },
+   },
+   links: [
++    {
++      brand: 'sony',
++      disabledReason:
++        'unverified: no structured price or availability signal found',
++      model: 'ps5 pro',
++      series: 'sonyps5pro',
++      url: 'https://www.target.com/p/-/A-93620188',
++    },
+     {
+       brand: 'sony',
+       model: 'ps5 console',
+diff --git a/src/store/model/walmart.ts b/src/store/model/walmart.ts
+index 1eed64f..38a4957 100644
+--- a/src/store/model/walmart.ts
++++ b/src/store/model/walmart.ts
+@@ -12,6 +12,14 @@ export const Walmart: Store = {
+     },
+   },
+   links: [
++    {
++      brand: 'sony',
++      disabledReason:
++        'unverified: bot challenge seen when checked, no trustworthy signal',
++      model: 'ps5 pro',
++      series: 'sonyps5pro',
++      url: 'https://www.walmart.com/ip/Sony-PlayStation-5-Pro-Console-PS5-Pro/18235967161',
++    },
+     {
+       brand: 'test:brand',
+       model: 'test:model',
+diff --git a/src/store/sony-direct.ts b/src/store/sony-direct.ts
+new file mode 100644
+index 0000000..b973a29
+--- /dev/null
++++ b/src/store/sony-direct.ts
+@@ -0,0 +1,157 @@
++import cheerio from 'cheerio';
++import {
++  StrictExpectation,
++  StrictOfferResult,
++  fail,
++  isPs5ProName,
++  judgeOffer,
++} from './strict-offer';
++
++/*
++ * direct.playstation.com has no JSON-LD. Its product hero is schema.org
++ * microdata: one `Product` scope with `<meta itemprop="name|sku">` holding
++ * two `Offer` scopes (neither has `itemprop="offers"`): one with
++ * `<meta itemprop="price">` and `priceCurrency`, the other with
++ * `<link itemprop="availability">`. This reads exactly that layout and
++ * refuses any deviation (second product, offers outside the product,
++ * duplicate or conflicting values, sku mismatch).
++ */
++
++const PRODUCT_TYPE = /^https?:\/\/schema\.org\/Product$/;
++const OFFER_TYPE = /^https?:\/\/schema\.org\/Offer$/;
++
++type Element = cheerio.Element;
++
++/** Parsed page plus helpers that answer questions about microdata scopes. */
++function microdata(html: string) {
++  const $ = cheerio.load(html);
++
++  const scopesOfType = (type: RegExp): Element[] =>
++    $('[itemscope]')
++      .toArray()
++      .filter(el => type.test(($(el).attr('itemtype') ?? '').trim()));
++
++  /** The scope an element's `itemprop` belongs to (never the element itself). */
++  const owner = (el: Element): Element | undefined =>
++    $(el).parent().closest('[itemscope]').get(0);
++
++  /** Elements that are direct properties of `scope` with this name. */
++  const props = (scope: Element, name: string): Element[] =>
++    $(scope)
++      .find('[itemprop]')
++      .toArray()
++      .filter(
++        el =>
++          owner(el) === scope &&
++          ($(el).attr('itemprop') ?? '').trim().split(/\s+/).includes(name)
++      );
++
++  /** Value of a `<meta content>` or `<link href>` property, else undefined. */
++  const value = (el: Element, tag: 'meta' | 'link'): string | undefined =>
++    $(el).is(tag) ? $(el).attr(tag === 'meta' ? 'content' : 'href') : undefined;
++
++  return {$, owner, props, scopesOfType, value};
++}
++
++/**
++ * Evaluates a direct.playstation.com product page (HTML as rendered by the
++ * browser) for one in-stock USD offer on the exact product.
++ *
++ * @param html Page HTML.
++ * @param expected Must carry the pinned Product `sku`.
++ * @param maxPrice Configured max price in USD; `priceCap` lowers it further.
++ */
++export function evaluateSonyDirect(
++  html: string,
++  expected: StrictExpectation,
++  maxPrice: number
++): StrictOfferResult {
++  const {$, owner, props, scopesOfType, value} = microdata(html);
++
++  if (expected.sku === undefined) {
++    return fail('no product sku pinned for this link', null);
++  }
++
++  const products = scopesOfType(PRODUCT_TYPE);
++  if (products.length === 0) {
++    return fail('no Product microdata on the page', null, {noData: true});
++  }
++
++  if (products.length > 1) {
++    return fail('ambiguous: several Product scopes', null);
++  }
++
++  const product = products[0];
++  if (owner(product) !== undefined) {
++    return fail('Product scope is nested inside another scope', null);
++  }
++
++  const single = (scope: Element, name: string, tag: 'meta' | 'link') => {
++    const found = props(scope, name);
++    return found.length === 1 ? value(found[0], tag) : undefined;
++  };
++
++  const sku = single(product, 'sku', 'meta');
++  if (sku === undefined) {
++    return fail('product sku missing or duplicated', null);
++  }
++
++  if (sku !== expected.sku) {
++    return fail(`product sku ${sku} is not the expected variant`, null);
++  }
++
++  if (!isPs5ProName(single(product, 'name', 'meta'))) {
++    return fail('product name is missing, duplicated or not PS5 Pro', null);
++  }
++
++  const codes = $(product)
++    .find('[data-product-code]')
++    .toArray()
++    .map(el => $(el).attr('data-product-code'));
++  if (codes.some(code => code !== sku)) {
++    return fail('page references a different product code', null);
++  }
++
++  for (const name of ['price', 'priceCurrency', 'availability']) {
++    if (props(product, name).length > 0) {
++      return fail(`${name} stated on the product instead of an offer`, null);
++    }
++  }
++
++  const offers = scopesOfType(OFFER_TYPE);
++  if (offers.some(offer => owner(offer) !== product)) {
++    return fail('offer scope outside the product', null);
++  }
++
++  const priced = offers.filter(offer => props(offer, 'price').length > 0);
++  const stocked = offers.filter(
++    offer => props(offer, 'availability').length > 0
++  );
++  if (priced.length !== 1) {
++    return fail(
++      `expected one offer with a price, found ${priced.length}`,
++      null
++    );
++  }
++
++  if (stocked.length !== 1) {
++    const found = stocked.length;
++    return fail(`expected one offer with availability, found ${found}`, null);
++  }
++
++  const availability = single(stocked[0], 'availability', 'link');
++  const currency = single(priced[0], 'priceCurrency', 'meta');
++  const price = single(priced[0], 'price', 'meta');
++  if (
++    availability === undefined ||
++    currency === undefined ||
++    price === undefined
++  ) {
++    return fail(
++      'offer price, currency or availability missing or repeated',
++      null
++    );
++  }
++
++  return judgeOffer({availability, currency, price}, expected, maxPrice);
++}
+diff --git a/src/store/strict-offer.ts b/src/store/strict-offer.ts
+new file mode 100644
+index 0000000..11bf8d9
+--- /dev/null
++++ b/src/store/strict-offer.ts
+@@ -0,0 +1,337 @@
++import {StrictOffer} from './model';
++
++export type StrictOfferResult = {
++  ok: boolean;
++  price: number | null;
++  reason: string;
++  /** The page carried no product data at all (empty, blocked or wrong page). */
++  noData?: boolean;
++  /** No product data and the page looks like a bot challenge: back off. */
++  challenge?: boolean;
++  /** The browser ended up away from the exact configured product URL. */
++  redirected?: boolean;
++};
++
++/** Link identity plus the exact product URL, for offers that state a url. */
++export type StrictExpectation = StrictOffer & {url?: string};
++
++/** The offer fields every extractor reduces its page to before judging. */
++export type OfferFields = {
++  availability: unknown;
++  condition?: unknown;
++  currency: unknown;
++  price: unknown;
++  seller?: string;
++  url?: unknown;
++};
++
++type Json = Record<string, unknown>;
++
++const NAME_PATTERN = /\b(playstation ?5|ps ?5) pro\b/;
++const EXCLUDED_NAME_PATTERN = new RegExp(
++  '\\b(bundle|refurbished|renewed|pre ?owned|used|open box|controller|' +
++    'dualsense|headset|charging|stand|cover|case|skin|camera|disc drive|' +
++    'gift card|warranty|protection plan|for (the )?(playstation ?5|ps ?5))\\b'
++);
++const CAPACITY_PATTERN = /\b\d+ ?(tb|gb)\b/g;
++const IN_STOCK_PATTERN = /^(https?:\/\/schema\.org\/)?InStock$/;
++const NEW_PATTERN = /^(https?:\/\/schema\.org\/)?NewCondition$/;
++
++function asArray(value: unknown): unknown[] {
++  if (value === undefined || value === null) {
++    return [];
++  }
++
++  return Array.isArray(value) ? value : [value];
++}
++
++function normalizeName(value: unknown): string {
++  return typeof value === 'string'
++    ? value
++        .toLowerCase()
++        .replace(/[^a-z0-9]+/g, ' ')
++        .trim()
++    : '';
++}
++
++/**
++ * True for a standalone PS5 Pro console name. A capacity in the name must be
++ * 2 TB; no capacity is accepted because the pinned SKU already fixes the
++ * variant.
++ */
++export function isPs5ProName(value: unknown): boolean {
++  const name = normalizeName(value);
++  if (!NAME_PATTERN.test(name) || EXCLUDED_NAME_PATTERN.test(name)) {
++    return false;
++  }
++
++  const capacities: string[] = name.match(CAPACITY_PATTERN) ?? [];
++  return capacities.every(capacity => capacity.replace(' ', '') === '2tb');
++}
++
++function hasType(node: Json, type: string): boolean {
++  return asArray(node['@type']).includes(type);
++}
++
++function collectNodes(value: unknown, nodes: Json[], depth: number) {
++  if (depth > 8 || typeof value !== 'object' || value === null) {
++    return;
++  }
++
++  if (Array.isArray(value)) {
++    for (const item of value) {
++      collectNodes(item, nodes, depth + 1);
++    }
++
++    return;
++  }
++
++  const node = value as Json;
++  nodes.push(node);
++  collectNodes(node['@graph'], nodes, depth + 1);
++  collectNodes(node.mainEntity, nodes, depth + 1);
++}
++
++function collectOffers(value: unknown, offers: Json[]) {
++  for (const item of asArray(value)) {
++    if (typeof item !== 'object' || item === null) {
++      continue;
++    }
++
++    const offer = item as Json;
++    if (hasType(offer, 'AggregateOffer') && offer.offers !== undefined) {
++      collectOffers(offer.offers, offers);
++    } else {
++      offers.push(offer);
++    }
++  }
++}
++
++function distinct(nodes: Json[]): Json[] {
++  const seen = new Set<string>();
++  return nodes.filter(node => {
++    const key = JSON.stringify(node);
++    if (seen.has(key)) {
++      return false;
++    }
++
++    seen.add(key);
++    return true;
++  });
++}
++
++function isExpectedProduct(node: Json, expected: StrictExpectation): boolean {
++  if (!hasType(node, 'Product') || !isPs5ProName(node.name)) {
++    return false;
++  }
++
++  if (expected.sku !== undefined && String(node.sku) !== expected.sku) {
++    return false;
++  }
++
++  // A Product sku that contradicts the pinned offer sku is a conflict.
++  const productSku = node.sku === undefined ? undefined : String(node.sku);
++  return (
++    expected.offerSku === undefined ||
++    productSku === undefined ||
++    productSku === expected.offerSku
++  );
++}
++
++function sellerName(offer: Json): string {
++  const seller = offer.seller;
++  if (typeof seller === 'string') {
++    return seller.trim().toLowerCase();
++  }
++
++  if (typeof seller === 'object' && seller !== null) {
++    return String((seller as Json).name ?? '')
++      .trim()
++      .toLowerCase();
++  }
++
++  return '';
++}
++
++/**
++ * Parses a schema.org price. Only a plain decimal number or numeric string
++ * (no currency symbol, no thousands separator, at most two decimals) above
++ * zero is accepted; anything else is unparsable and returns null.
++ */
++export function parsePrice(value: unknown): number | null {
++  if (typeof value === 'number') {
++    const isCents = Math.round(value * 100) / 100 === value;
++    return Number.isFinite(value) && value > 0 && isCents ? value : null;
++  }
++
++  const text = typeof value === 'string' ? value.trim() : '';
++  if (/^\d{1,5}(\.\d{1,2})?$/.test(text)) {
++    const parsed = Number.parseFloat(text);
++    return parsed > 0 ? parsed : null;
++  }
++
++  return null;
++}
++
++export function fail(
++  reason: string,
++  price: number | null,
++  extra: Partial<StrictOfferResult> = {}
++): StrictOfferResult {
++  return {ok: false, price, reason, ...extra};
++}
++
++function trimPath(pathname: string): string {
++  return pathname.replace(/\/$/, '');
++}
++
++/** Same origin and path (query and fragment ignored); false if unparsable. */
++export function isSameUrl(actual: unknown, expected: string): boolean {
++  try {
++    const a = new URL(String(actual));
++    const b = new URL(expected);
++    return (
++      a.origin === b.origin && trimPath(a.pathname) === trimPath(b.pathname)
++    );
++  } catch {
++    return false;
++  }
++}
++
++/**
++ * The USD ceiling an offer is compared against: the configured max price,
++ * lowered to the link's hard `priceCap` if that is smaller. A missing,
++ * non-finite or non-positive value on either side yields 0 (never alerts).
++ */
++export function effectiveCeiling(maxPrice: number, priceCap?: number): number {
++  const ceiling =
++    priceCap === undefined ? maxPrice : Math.min(maxPrice, priceCap);
++  return Number.isFinite(ceiling) && ceiling > 0 ? ceiling : 0;
++}
++
++/**
++ * Judges one reduced offer. Every unknown, ambiguous or unparsable signal
++ * fails closed. Order: currency, price, availability, condition, url, seller,
++ * ceiling.
++ */
++export function judgeOffer(
++  offer: OfferFields,
++  expected: StrictExpectation,
++  maxPrice: number
++): StrictOfferResult {
++  const price = parsePrice(offer.price);
++  if (String(offer.currency).toUpperCase() !== 'USD') {
++    return fail('currency is not USD', price);
++  }
++
++  if (price === null) {
++    return fail('price missing or unparsable', null);
++  }
++
++  if (!IN_STOCK_PATTERN.test(String(offer.availability))) {
++    return fail('not in stock', price);
++  }
++
++  const condition = offer.condition;
++  if (condition === undefined) {
++    if (expected.requireNew) {
++      return fail('offer condition is not explicitly new', price);
++    }
++  } else if (!NEW_PATTERN.test(String(condition))) {
++    return fail('offer is not new', price);
++  }
++
++  if (
++    expected.url !== undefined &&
++    offer.url !== undefined &&
++    !isSameUrl(offer.url, expected.url)
++  ) {
++    return fail('offer url is not the exact product url', price);
++  }
++
++  if (
++    expected.seller !== undefined &&
++    (offer.seller ?? '').trim().toLowerCase() !== expected.seller.toLowerCase()
++  ) {
++    return fail('seller is not the expected first party', price);
++  }
++
++  const ceiling = effectiveCeiling(maxPrice, expected.priceCap);
++  if (ceiling === 0) {
++    return fail('no price ceiling configured', price);
++  }
++
++  if (Math.round(price * 100) > Math.round(ceiling * 100)) {
++    return fail(`price ${price} exceeds ceiling ${ceiling}`, price);
++  }
++
++  return {ok: true, price, reason: 'in stock at or under ceiling'};
++}
++
++/**
++ * Decides whether schema.org JSON-LD blocks describe one in-stock offer for
++ * the expected product at or under the ceiling (USD). With `offerSku` the one
++ * Offer carrying that sku is selected (other offers, e.g. used or alternate
++ * listings, are ignored but never substituted); without it the product must
++ * have exactly one offer. Every unknown, ambiguous or unparsable signal fails
++ * closed.
++ *
++ * @param blocks Text of every `application/ld+json` script on the page.
++ * @param expected Product identity the offer must match.
++ * @param maxPrice Highest acceptable price in USD; 0 or less never alerts.
++ */
++export function evaluateStrictOffer(
++  blocks: string[],
++  expected: StrictExpectation,
++  maxPrice: number
++): StrictOfferResult {
++  const nodes: Json[] = [];
++  for (const block of blocks) {
++    try {
++      collectNodes(JSON.parse(block), nodes, 0);
++    } catch {
++      // Malformed block: ignore it, the remaining blocks may still be valid.
++    }
++  }
++
++  const products = distinct(nodes.filter(n => isExpectedProduct(n, expected)));
++  if (products.length === 0) {
++    return fail('no matching PS5 Pro product in structured data', null, {
++      noData: !nodes.some(n => hasType(n, 'Product')),
++    });
++  }
++
++  if (products.length > 1) {
++    return fail('ambiguous: several matching products', null);
++  }
++
++  const offers: Json[] = [];
++  collectOffers(products[0].offers, offers);
++  const wanted = expected.offerSku;
++  const candidates = distinct(
++    wanted === undefined
++      ? offers
++      : offers.filter(o => o.sku !== undefined && String(o.sku) === wanted)
++  );
++  if (candidates.length !== 1) {
++    const subject = wanted === undefined ? 'offer' : `offer with sku ${wanted}`;
++    return fail(
++      `expected exactly one ${subject}, found ${candidates.length}`,
++      null
++    );
++  }
++
++  const offer = candidates[0];
++  return judgeOffer(
++    {
++      availability: offer.availability,
++      condition: offer.itemCondition,
++      currency: offer.priceCurrency,
++      price: offer.price,
++      seller: sellerName(offer),
++      url: offer.url,
++    },
++    expected,
++    maxPrice
++  );
++}
+diff --git a/src/store/strict-page.ts b/src/store/strict-page.ts
+new file mode 100644
+index 0000000..6238414
+--- /dev/null
++++ b/src/store/strict-page.ts
+@@ -0,0 +1,84 @@
++import cheerio from 'cheerio';
++import {StrictOffer} from './model';
++import {
++  StrictOfferResult,
++  evaluateStrictOffer,
++  fail,
++  isSameUrl,
++} from './strict-offer';
++import {evaluateSonyDirect} from './sony-direct';
++
++export type StrictPage = {
++  /** Page HTML as rendered by the browser. */
++  html: string;
++  /** Exact product URL configured for the link. */
++  linkUrl: string;
++  /** Highest acceptable price in USD from configuration. */
++  maxPrice: number;
++  /** URL the browser ended on. */
++  pageUrl: string;
++};
++
++// Markers of the common bot-challenge interstitials. They are only consulted
++// when the page has no product data, so a product page that merely loads a
++// captcha script is never mistaken for a challenge.
++const CHALLENGE_PATTERN = new RegExp(
++  '<title>\\s*(just a moment|attention required|access denied|' +
++    'pardon our interruption|robot or human|are you a human|' +
++    'verify you are (a )?human)|/cdn-cgi/challenge-platform|cf-chl-|' +
++    'id="challenge-form"|px-captcha|captcha-delivery\\.com|' +
++    '_incapsula_resource|g-recaptcha|h-captcha',
++  'i'
++);
++
++export function looksLikeChallenge(html: string): boolean {
++  return CHALLENGE_PATTERN.test(html);
++}
++
++/** Text of every `application/ld+json` script in the page. */
++export function extractJsonLdBlocks(html: string): string[] {
++  const $ = cheerio.load(html);
++  return $('script[type="application/ld+json"]')
++    .toArray()
++    .map(el => $(el).html() ?? '');
++}
++
++function evaluateStructuredData(
++  html: string,
++  expected: StrictOffer & {url: string},
++  maxPrice: number
++): StrictOfferResult {
++  return expected.format === 'sony-direct'
++    ? evaluateSonyDirect(html, expected, maxPrice)
++    : evaluateStrictOffer(extractJsonLdBlocks(html), expected, maxPrice);
++}
++
++/**
++ * The strict link decision for one loaded page: the browser must still be on
++ * the exact product URL, then the page's structured data must prove one
++ * in-stock USD offer for the exact product at or under the ceiling. A page
++ * with no product data that looks like a bot challenge is flagged so the
++ * caller backs off instead of retrying on the normal schedule.
++ */
++export function evaluateStrictPage(
++  page: StrictPage,
++  expected: StrictOffer
++): StrictOfferResult {
++  if (!isSameUrl(page.pageUrl, page.linkUrl)) {
++    return fail('redirected away from the exact product URL', null, {
++      challenge: looksLikeChallenge(page.html),
++      redirected: true,
++    });
++  }
++
++  const result = evaluateStructuredData(
++    page.html,
++    {...expected, url: page.linkUrl},
++    page.maxPrice
++  );
++  if (!result.ok && result.noData && looksLikeChallenge(page.html)) {
++    return {...result, challenge: true, reason: 'bot challenge page'};
++  }
++
++  return result;
++}
+diff --git a/test/fixtures/ps5-pro-pages.ts b/test/fixtures/ps5-pro-pages.ts
+new file mode 100644
+index 0000000..43d93ba
+--- /dev/null
++++ b/test/fixtures/ps5-pro-pages.ts
+@@ -0,0 +1,198 @@
++/*
++ * Minimal pages that reproduce the structured-data shape two retailers were
++ * observed to serve for the PS5 Pro 2 TB (both out of stock, HTTP 200).
++ * Only the structured-data skeleton (microdata scopes and properties, the
++ * data-product-code attributes, the JSON-LD keys) is kept, plus neighbouring
++ * markup a parser could confuse it with. No retailer prose, class names,
++ * scripts or assets are copied. Controlled in-stock pages are the same shape
++ * with the availability value flipped.
++ */
++
++export const SONY_URL =
++  'https://direct.playstation.com/en-us/buy-consoles/playstation5-pro-console';
++export const GAMESTOP_URL =
++  'https://www.gamestop.com/consoles-hardware/playstation-5/consoles/products/sony-playstation-5-pro-console-2tb/416188.html';
++
++export type SonyOptions = {
++  availability?: string;
++  currency?: string;
++  /** Replaces the whole price meta line (e.g. to drop or repeat it). */
++  priceLine?: string;
++  name?: string;
++  price?: string;
++  productCode?: string;
++  /** Markup placed after the availability offer, still inside the product. */
++  insideProduct?: string;
++  /** Markup placed after the product scope closes. */
++  afterProduct?: string;
++  /** Replaces the sku meta line. */
++  skuLine?: string;
++  /** Replaces the availability offer scope. */
++  stockScope?: string;
++};
++
++/** direct.playstation.com: microdata only, no JSON-LD. Defaults = observed. */
++export function sonyPage(options: SonyOptions = {}): string {
++  const code = options.productCode ?? '1000050805';
++  const name = options.name ?? 'PlayStation®5 Pro Console';
++  const availability = options.availability ?? 'https://schema.org/OutOfStock';
++  const priceLine =
++    options.priceLine ??
++    `<meta itemprop="price" content="${options.price ?? '899.0'}"/>`;
++  const skuLine = options.skuLine ?? `<meta itemprop="sku" content="${code}"/>`;
++  const stockScope =
++    options.stockScope ??
++    `<div itemscope itemtype="http://schema.org/Offer">
++        <link itemprop="availability" href="${availability}"/>
++      </div>`;
++
++  return `<!DOCTYPE html>
++<html lang="en-US">
++<head><title>${name} | PlayStation Direct</title></head>
++<body>
++<nav>
++  <ol itemscope itemtype="http://schema.org/BreadcrumbList">
++    <li itemprop="itemListElement" itemscope itemtype="http://schema.org/ListItem">
++      <a href="/en-us" itemprop="item"><span itemprop="name">Home</span></a>
++      <meta itemprop="position" content="1"/>
++    </li>
++    <li itemprop="itemListElement" itemscope itemtype="http://schema.org/ListItem">
++      <span itemprop="name">${name}</span>
++      <meta itemprop="position" content="2"/>
++    </li>
++  </ol>
++</nav>
++<div itemscope itemtype="https://schema.org/Product">
++  <div data-product-code="${code}">
++    <div data-product-code="${code}" hidden><span>899</span></div>
++    <button data-product-code="${code}" hidden>Add to Cart</button>
++    <h1>${name}</h1>
++    <meta itemprop="name" content="${name}"/>
++    ${skuLine}
++    <meta itemprop="category" content="Consoles"/>
++    <meta itemprop="url" content="https://direct.playstation.com/en-us/consoles/console/playstation5-pro-console"/>
++    <div data-product-code="${code}">
++      <div itemscope itemtype="https://schema.org/Offer">
++        ${priceLine}
++        <meta itemprop="priceCurrency" content="${options.currency ?? 'USD'}"/>
++      </div>
++    </div>
++    <div>
++      ${stockScope}
++      <p hidden>Currently Unavailable</p>
++    </div>
++    ${options.insideProduct ?? ''}
++  </div>
++</div>
++${options.afterProduct ?? ''}
++</body>
++</html>`;
++}
++
++export const SONY_OFFER_SCOPE = (inner: string, http = 'https') =>
++  `<div itemscope itemtype="${http}://schema.org/Offer">${inner}</div>`;
++
++export type GamestopOffer = Record<string, unknown>;
++
++/** The one offer GameStop was observed to publish (before the flip). */
++export function gamestopOffer(overrides: GamestopOffer = {}): GamestopOffer {
++  return {
++    '@type': 'Offer',
++    url: GAMESTOP_URL,
++    name: 'New',
++    sku: '416188',
++    price: '899.99',
++    priceCurrency: 'USD',
++    seller: {'@type': 'Organization', name: 'GameStop'},
++    category: 'Consoles',
++    availability: 'https://schema.org/OutOfStock',
++    itemCondition: 'https://schema.org/NewCondition',
++    ...overrides,
++  };
++}
++
++export type GamestopOptions = {
++  /** Replaces the offers array of the Product. */
++  offers?: GamestopOffer[];
++  /** Merged over the Product node (use `sku: undefined` to drop a key). */
++  product?: Record<string, unknown>;
++  /** Extra head markup, e.g. a second structured-data block. */
++  extraHead?: string;
++};
++
++/**
++ * gamestop.com: JSON-LD array of Product + VideoObject, a breadcrumb block and
++ * an FAQ block. The Product has no sku; the sku lives on the Offer.
++ */
++export function gamestopPage(options: GamestopOptions = {}): string {
++  const product = {
++    '@context': 'https://schema.org',
++    '@type': 'Product',
++    '@id': GAMESTOP_URL,
++    name: 'Sony PlayStation 5 Pro Console 2TB',
++    description: 'Console.',
++    url: GAMESTOP_URL,
++    brand: {'@type': 'Brand', name: 'Sony Interactive Entertainment'},
++    additionalProperty: [
++      {'@type': 'PropertyValue', name: 'Storage Capacity', value: '2TB'},
++    ],
++    offers: options.offers ?? [gamestopOffer()],
++    releaseDate: '2024-11-07',
++    ...options.product,
++  };
++  const video = {
++    '@context': 'https://schema.org',
++    '@type': 'VideoObject',
++    name: 'Sony PlayStation 5 Pro Console 2TB',
++    description: 'Console.',
++  };
++  const breadcrumb = {
++    '@context': 'https://schema.org',
++    '@type': 'BreadcrumbList',
++    itemListElement: [
++      {
++        '@type': 'ListItem',
++        position: 1,
++        name: 'Home',
++        item: 'https://www.gamestop.com/',
++      },
++    ],
++  };
++  const faq = {
++    '@context': 'https://schema.org',
++    '@type': 'FAQPage',
++    mainEntity: [
++      {
++        '@type': 'Question',
++        name: 'Does the PS5 Pro play PS5 games?',
++        acceptedAnswer: {'@type': 'Answer', text: 'Yes.'},
++      },
++    ],
++  };
++  const ld = (data: unknown) =>
++    `<script type="application/ld+json">${JSON.stringify(data)}</script>`;
++
++  return `<!DOCTYPE html>
++<html lang="en">
++<head>
++<title>Sony PlayStation 5 Pro Console 2TB | GameStop</title>
++${ld([product, video])}
++${ld(breadcrumb)}
++${options.extraHead ?? ''}
++</head>
++<body>
++<h1>Sony PlayStation 5 Pro Console 2TB</h1>
++${ld(faq)}
++</body>
++</html>`;
++}
++
++/** An HTTP 200 bot-challenge interstitial: no product data of any kind. */
++export const CHALLENGE_PAGE = `<!DOCTYPE html>
++<html lang="en-US">
++<head><title>Just a moment...</title></head>
++<body>
++<div id="challenge-form">Checking your browser before accessing the site.</div>
++<script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
++</body>
++</html>`;
+diff --git a/test/test-ps5-pro-gamestop.ts b/test/test-ps5-pro-gamestop.ts
+new file mode 100644
+index 0000000..1515dbf
+--- /dev/null
++++ b/test/test-ps5-pro-gamestop.ts
+@@ -0,0 +1,271 @@
++import * as assert from 'assert';
++import {
++  GAMESTOP_URL,
++  gamestopOffer,
++  gamestopPage,
++} from './fixtures/ps5-pro-pages';
++import {CHALLENGE_PAGE} from './fixtures/ps5-pro-pages';
++import {Gamestop} from '../src/store/model/gamestop';
++import {Link} from '../src/store/model';
++import {
++  evaluateStrictPage,
++  extractJsonLdBlocks,
++} from '../src/store/strict-page';
++
++const IN_STOCK = 'https://schema.org/InStock';
++const MAX = 899.99;
++
++const link = Gamestop.links.find(
++  (l: Link) => l.series === 'sonyps5pro'
++) as Link;
++
++function evaluate(html: string, maxPrice = MAX, pageUrl = GAMESTOP_URL) {
++  return evaluateStrictPage(
++    {html, linkUrl: link.url, maxPrice, pageUrl},
++    link.strictOffer ?? {}
++  );
++}
++
++const inStock = (overrides: Record<string, unknown> = {}) =>
++  gamestopOffer({availability: IN_STOCK, ...overrides});
++
++function refuses(html: string, message: string, maxPrice = MAX) {
++  const result = evaluate(html, maxPrice);
++  assert.strictEqual(result.ok, false, message);
++  return result;
++}
++
++describe('GameStop page (JSON-LD, sku on the Offer)', () => {
++  it('is configured with the exact URL, offer sku, seller, condition and cap', () => {
++    assert.strictEqual(link.url, GAMESTOP_URL);
++    assert.deepStrictEqual(link.strictOffer, {
++      offerSku: '416188',
++      priceCap: 899.99,
++      requireNew: true,
++      seller: 'GameStop',
++    });
++    assert.strictEqual(link.cartUrl, undefined);
++  });
++
++  it('extracts every JSON-LD block from the page markup', () => {
++    assert.strictEqual(extractJsonLdBlocks(gamestopPage()).length, 3);
++    assert.strictEqual(extractJsonLdBlocks(CHALLENGE_PAGE).length, 0);
++  });
++
++  it('selects the offer sku on the observed shape: priced, but out of stock', () => {
++    const result = evaluate(gamestopPage());
++    assert.strictEqual(result.ok, false);
++    assert.strictEqual(result.reason, 'not in stock');
++    assert.strictEqual(result.price, 899.99);
++  });
++
++  it('alerts when the same shape is flipped to InStock at MSRP', () => {
++    const result = evaluate(gamestopPage({offers: [inStock()]}));
++    assert.strictEqual(result.ok, true, result.reason);
++    assert.strictEqual(result.price, 899.99);
++  });
++
++  it('caps the price at MSRP even when the configured ceiling is higher', () => {
++    const dear = gamestopPage({offers: [inStock({price: '949.99'})]});
++    assert.strictEqual(evaluate(dear, 1200).ok, false);
++    const cent = gamestopPage({offers: [inStock({price: '900.00'})]});
++    assert.strictEqual(evaluate(cent, 1200).ok, false);
++    const msrp = gamestopPage({offers: [inStock()]});
++    assert.strictEqual(evaluate(msrp, 1200).ok, true);
++    assert.strictEqual(evaluate(msrp, 799.99).ok, false);
++  });
++
++  it('never alerts without a configured ceiling', () => {
++    const html = gamestopPage({offers: [inStock()]});
++    for (const max of [0, Number.NaN, null as unknown as number]) {
++      assert.strictEqual(evaluate(html, max).ok, false, String(max));
++    }
++  });
++
++  it('requires the GameStop seller', () => {
++    const wrong = [
++      {seller: {'@type': 'Organization', name: 'Some Marketplace Seller'}},
++      {seller: 'Game Stop Resale'},
++      {seller: undefined},
++      {seller: {'@type': 'Organization'}},
++    ];
++    for (const override of wrong) {
++      refuses(
++        gamestopPage({offers: [inStock(override)]}),
++        JSON.stringify(override)
++      );
++    }
++
++    const ok = [{seller: {name: ' gamestop '}}, {seller: 'GameStop'}];
++    for (const override of ok) {
++      const result = evaluate(gamestopPage({offers: [inStock(override)]}));
++      assert.strictEqual(result.ok, true, JSON.stringify(override));
++    }
++  });
++
++  it('requires an explicit NewCondition on the selected offer', () => {
++    for (const itemCondition of [
++      undefined,
++      'https://schema.org/UsedCondition',
++      'https://schema.org/RefurbishedCondition',
++      'https://schema.org/DamagedCondition',
++      'New',
++    ]) {
++      const html = gamestopPage({offers: [inStock({itemCondition})]});
++      refuses(html, String(itemCondition));
++    }
++  });
++
++  it('selects only the exact offer sku and never substitutes another listing', () => {
++    const used = inStock({
++      sku: '416189',
++      name: 'Pre-Owned',
++      price: '749.99',
++      itemCondition: 'https://schema.org/UsedCondition',
++    });
++    // Exact listing is out of stock; a cheaper in-stock used listing must not alert.
++    refuses(gamestopPage({offers: [gamestopOffer(), used]}), 'used in stock');
++    refuses(gamestopPage({offers: [used, gamestopOffer()]}), 'used first');
++    // Exact listing in stock: an out-of-stock alternate does not block it.
++    const alternate = gamestopOffer({
++      sku: '416189',
++      itemCondition: 'https://schema.org/UsedCondition',
++    });
++    const html = gamestopPage({offers: [alternate, inStock()]});
++    assert.strictEqual(evaluate(html).ok, true);
++    // Only other skus: nothing selected.
++    const other = refuses(gamestopPage({offers: [used]}), 'other sku only');
++    assert.strictEqual(
++      other.reason,
++      'expected exactly one offer with sku 416188, found 0'
++    );
++    refuses(
++      gamestopPage({offers: [inStock({sku: undefined})]}),
++      'offer sku missing'
++    );
++    refuses(gamestopPage({offers: []}), 'no offers');
++  });
++
++  it('refuses two different offers that both claim the exact sku', () => {
++    const twin = inStock({
++      itemCondition: 'https://schema.org/UsedCondition',
++      price: '399.99',
++    });
++    const result = refuses(gamestopPage({offers: [inStock(), twin]}), 'twin');
++    assert.strictEqual(
++      result.reason,
++      'expected exactly one offer with sku 416188, found 2'
++    );
++    const same = gamestopPage({offers: [inStock(), inStock()]});
++    assert.strictEqual(evaluate(same).ok, true);
++  });
++
++  it('refuses wrong or missing price and currency', () => {
++    const cases = [
++      {priceCurrency: 'CAD'},
++      {priceCurrency: undefined},
++      {price: undefined},
++      {price: '$899.99'},
++      {price: '899,99'},
++      {price: '0'},
++      {price: 'TBD'},
++    ];
++    for (const override of cases) {
++      refuses(
++        gamestopPage({offers: [inStock(override)]}),
++        JSON.stringify(override)
++      );
++    }
++  });
++
++  it('refuses every availability other than InStock', () => {
++    for (const availability of [
++      'https://schema.org/OutOfStock',
++      'https://schema.org/PreOrder',
++      'https://schema.org/BackOrder',
++      'https://schema.org/InStoreOnly',
++      'https://schema.org/LimitedAvailability',
++      undefined,
++    ]) {
++      refuses(
++        gamestopPage({offers: [gamestopOffer({availability})]}),
++        String(availability)
++      );
++    }
++  });
++
++  it('refuses an offer whose url is not the exact product url', () => {
++    const other = inStock({
++      url: 'https://www.gamestop.com/consoles-hardware/playstation-5/consoles/products/sony-playstation-5-console/999999.html',
++    });
++    refuses(gamestopPage({offers: [other]}), 'other url');
++    const noUrl = gamestopPage({offers: [inStock({url: undefined})]});
++    assert.strictEqual(evaluate(noUrl).ok, true);
++  });
++
++  it('refuses a Product whose own sku conflicts with the offer sku', () => {
++    const html = gamestopPage({offers: [inStock()], product: {sku: '999999'}});
++    refuses(html, 'conflicting product sku');
++    const agree = gamestopPage({offers: [inStock()], product: {sku: '416188'}});
++    assert.strictEqual(evaluate(agree).ok, true);
++  });
++
++  it('refuses another variant by name and ignores the FAQ and video blocks', () => {
++    const names = [
++      'Sony PlayStation 5 Digital Edition Console',
++      'Sony PlayStation 5 Pro Console 1TB',
++      'Sony PlayStation 5 Pro Console Bundle',
++      'Pre-Owned Sony PlayStation 5 Pro Console 2TB',
++      'Sony PlayStation 5 Pro Console Cover',
++    ];
++    for (const name of names) {
++      refuses(gamestopPage({offers: [inStock()], product: {name}}), name);
++    }
++  });
++
++  it('refuses a second matching Product with different data', () => {
++    const second = JSON.stringify({
++      '@context': 'https://schema.org',
++      '@type': 'Product',
++      name: 'Sony PlayStation 5 Pro Console 2TB',
++      offers: [inStock({price: '799.99'})],
++    });
++    const html = gamestopPage({
++      offers: [inStock()],
++      extraHead: `<script type="application/ld+json">${second}</script>`,
++    });
++    refuses(html, 'two products');
++  });
++
++  it('refuses a redirect away from the exact URL', () => {
++    const html = gamestopPage({offers: [inStock()]});
++    const moved = evaluateStrictPage(
++      {
++        html,
++        linkUrl: link.url,
++        maxPrice: MAX,
++        pageUrl: 'https://www.gamestop.com/search/?q=ps5',
++      },
++      link.strictOffer ?? {}
++    );
++    assert.strictEqual(moved.ok, false);
++    assert.strictEqual(moved.redirected, true);
++  });
++
++  it('flags a challenge page for backoff and never alerts on it', () => {
++    const result = evaluate(CHALLENGE_PAGE);
++    assert.strictEqual(result.ok, false);
++    assert.strictEqual(result.challenge, true);
++  });
++
++  it('ignores malformed JSON-LD and refuses a page with none', () => {
++    const broken = gamestopPage({
++      offers: [inStock()],
++      extraHead: '<script type="application/ld+json">{not json</script>',
++    });
++    assert.strictEqual(evaluate(broken).ok, true);
++    const result = refuses('<html><body>PS5 Pro</body></html>', 'no ld+json');
++    assert.strictEqual(result.noData, true);
++    assert.strictEqual(result.challenge, undefined);
++  });
++});
+diff --git a/test/test-ps5-pro-sony-direct.ts b/test/test-ps5-pro-sony-direct.ts
+new file mode 100644
+index 0000000..2070869
+--- /dev/null
++++ b/test/test-ps5-pro-sony-direct.ts
+@@ -0,0 +1,282 @@
++import * as assert from 'assert';
++import {
++  CHALLENGE_PAGE,
++  SONY_OFFER_SCOPE,
++  SONY_URL,
++  sonyPage,
++} from './fixtures/ps5-pro-pages';
++import {Link} from '../src/store/model';
++import {PlayStation} from '../src/store/model/playstation';
++import {evaluateStrictPage} from '../src/store/strict-page';
++
++const IN_STOCK = 'https://schema.org/InStock';
++const MAX = 899.99;
++
++// The real configured link, so these tests cover the shipped configuration.
++const link = PlayStation.links.find(
++  (l: Link) => l.series === 'sonyps5pro'
++) as Link;
++
++function evaluate(html: string, maxPrice = MAX, pageUrl = SONY_URL) {
++  return evaluateStrictPage(
++    {html, linkUrl: link.url, maxPrice, pageUrl},
++    link.strictOffer ?? {}
++  );
++}
++
++function refuses(html: string, message: string, maxPrice = MAX) {
++  const result = evaluate(html, maxPrice);
++  assert.strictEqual(result.ok, false, message);
++  return result;
++}
++
++describe('PlayStation Direct page (microdata)', () => {
++  it('is configured with the exact URL, sku and MSRP cap', () => {
++    assert.strictEqual(link.url, SONY_URL);
++    assert.strictEqual(link.strictOffer?.format, 'sony-direct');
++    assert.strictEqual(link.strictOffer?.sku, '1000050805');
++    assert.strictEqual(link.strictOffer?.priceCap, 899.99);
++    assert.strictEqual(link.cartUrl, undefined);
++  });
++
++  it('reads the observed out-of-stock page as a priced, unavailable offer', () => {
++    const result = evaluate(sonyPage());
++    assert.strictEqual(result.ok, false);
++    assert.strictEqual(result.reason, 'not in stock');
++    assert.strictEqual(result.price, 899);
++    assert.strictEqual(result.challenge, undefined);
++  });
++
++  it('alerts when the same page is flipped to InStock at MSRP', () => {
++    const result = evaluate(sonyPage({availability: IN_STOCK}));
++    assert.strictEqual(result.ok, true, result.reason);
++    assert.strictEqual(result.price, 899);
++  });
++
++  it('accepts http schema.org availability and a $899.99 plain decimal', () => {
++    const http = sonyPage({availability: 'http://schema.org/InStock'});
++    assert.strictEqual(evaluate(http).ok, true);
++    const exact = sonyPage({availability: IN_STOCK, price: '899.99'});
++    assert.strictEqual(evaluate(exact).ok, true);
++  });
++
++  it('caps the price at MSRP even when the configured ceiling is higher', () => {
++    const dear = sonyPage({availability: IN_STOCK, price: '949.0'});
++    assert.strictEqual(evaluate(dear, 1200).ok, false);
++    const penny = sonyPage({availability: IN_STOCK, price: '900.0'});
++    assert.strictEqual(evaluate(penny, 1200).ok, false);
++    const msrp = sonyPage({availability: IN_STOCK});
++    assert.strictEqual(evaluate(msrp, 1200).ok, true);
++  });
++
++  it('honours a configured ceiling lower than MSRP', () => {
++    assert.strictEqual(
++      evaluate(sonyPage({availability: IN_STOCK}), 850).ok,
++      false
++    );
++  });
++
++  it('never alerts without a configured ceiling', () => {
++    const html = sonyPage({availability: IN_STOCK});
++    for (const max of [0, -1, Number.NaN, null as unknown as number]) {
++      assert.strictEqual(evaluate(html, max).ok, false, String(max));
++    }
++  });
++
++  it('refuses every availability other than InStock', () => {
++    for (const availability of [
++      'https://schema.org/OutOfStock',
++      'https://schema.org/PreOrder',
++      'https://schema.org/BackOrder',
++      'https://schema.org/InStoreOnly',
++      'https://schema.org/LimitedAvailability',
++      'https://schema.org/OnlineOnly',
++      'https://schema.org/SoldOut',
++      'https://schema.org/InStockElsewhere',
++      '',
++    ]) {
++      refuses(sonyPage({availability}), availability);
++    }
++  });
++
++  it('refuses a missing availability offer or one stated as <meta>', () => {
++    const none = sonyPage({stockScope: ''});
++    assert.strictEqual(
++      refuses(none, 'no stock scope').reason,
++      'expected one offer with availability, found 0'
++    );
++    const meta = sonyPage({
++      stockScope: SONY_OFFER_SCOPE(
++        `<meta itemprop="availability" content="${IN_STOCK}"/>`
++      ),
++    });
++    refuses(meta, 'availability as meta');
++  });
++
++  it('refuses wrong, missing or repeated price and currency', () => {
++    refuses(sonyPage({availability: IN_STOCK, currency: 'CAD'}), 'CAD');
++    refuses(sonyPage({availability: IN_STOCK, currency: ''}), 'empty currency');
++    refuses(sonyPage({availability: IN_STOCK, price: '$899.00'}), 'symbol');
++    refuses(sonyPage({availability: IN_STOCK, price: '0'}), 'zero');
++    refuses(sonyPage({availability: IN_STOCK, price: ''}), 'empty price');
++    refuses(sonyPage({availability: IN_STOCK, priceLine: ''}), 'no price');
++    const twice =
++      '<meta itemprop="price" content="899.0"/><meta itemprop="price" content="799.0"/>';
++    refuses(
++      sonyPage({availability: IN_STOCK, priceLine: twice}),
++      'repeated price'
++    );
++  });
++
++  it('refuses a different sku, name or product code', () => {
++    const base = {availability: IN_STOCK};
++    refuses(sonyPage({...base, productCode: '1000050806'}), 'other sku');
++    refuses(
++      sonyPage({...base, name: 'PlayStation®5 Digital Edition Console'}),
++      'name'
++    );
++    refuses(
++      sonyPage({...base, name: 'PlayStation®5 Pro Console Bundle'}),
++      'bundle'
++    );
++    refuses(sonyPage({...base, name: 'PlayStation®5 Pro Console 1TB'}), '1TB');
++    refuses(sonyPage({...base, skuLine: ''}), 'no sku');
++    const twice =
++      '<meta itemprop="sku" content="1000050805"/><meta itemprop="sku" content="1000050805"/>';
++    refuses(sonyPage({...base, skuLine: twice}), 'repeated sku');
++    const stray = '<div data-product-code="1000050999"></div>';
++    refuses(
++      sonyPage({...base, insideProduct: stray}),
++      'conflicting product code'
++    );
++  });
++
++  it('refuses an availability offer outside the product (invalid relation)', () => {
++    const outside = sonyPage({
++      availability: IN_STOCK,
++      stockScope: '',
++      afterProduct: SONY_OFFER_SCOPE(
++        `<link itemprop="availability" href="${IN_STOCK}"/>`
++      ),
++    });
++    const result = refuses(outside, 'offer outside product');
++    assert.strictEqual(result.reason, 'offer scope outside the product');
++  });
++
++  it('refuses an offer nested in another scope', () => {
++    const nested = sonyPage({
++      availability: IN_STOCK,
++      insideProduct: `<div itemscope itemtype="http://schema.org/ListItem">${SONY_OFFER_SCOPE(
++        `<link itemprop="availability" href="${IN_STOCK}"/>`
++      )}</div>`,
++    });
++    refuses(nested, 'offer inside a ListItem inside the product');
++  });
++
++  it('refuses conflicting or repeated offers', () => {
++    const second = SONY_OFFER_SCOPE(
++      `<link itemprop="availability" href="${IN_STOCK}"/>`,
++      'http'
++    );
++    refuses(sonyPage({insideProduct: second}), 'OOS offer plus InStock offer');
++    const sameTwice = sonyPage({availability: IN_STOCK, insideProduct: second});
++    refuses(sameTwice, 'two availability offers');
++    const cheaper = SONY_OFFER_SCOPE(
++      '<meta itemprop="price" content="499.0"/><meta itemprop="priceCurrency" content="USD"/>'
++    );
++    refuses(
++      sonyPage({availability: IN_STOCK, insideProduct: cheaper}),
++      'two priced offers'
++    );
++  });
++
++  it('refuses price, currency or availability stated on the product itself', () => {
++    const onProduct = '<meta itemprop="price" content="1.0"/>';
++    refuses(
++      sonyPage({availability: IN_STOCK, insideProduct: onProduct}),
++      'price on product'
++    );
++  });
++
++  it('refuses a second Product scope or a nested one', () => {
++    const second = sonyPage({availability: IN_STOCK}).replace(
++      /<!DOCTYPE html>[\s\S]*<body>|<\/body>[\s\S]*/g,
++      ''
++    );
++    refuses(
++      sonyPage({availability: IN_STOCK, afterProduct: second}),
++      'second product'
++    );
++    const bare = `<div itemscope itemtype="https://schema.org/Product">
++      <meta itemprop="name" content="PlayStation®5 Pro Console"/></div>`;
++    const lone = refuses(
++      sonyPage({availability: IN_STOCK, afterProduct: bare}),
++      'second product without offers'
++    );
++    assert.strictEqual(lone.reason, 'ambiguous: several Product scopes');
++    const product = '<div itemscope itemtype="https://schema.org/Product">';
++    const nested = sonyPage({availability: IN_STOCK})
++      .replace(
++        product,
++        `<div itemscope itemtype="https://schema.org/WebPage">${product}`
++      )
++      .replace('</body>', '</div></body>');
++    refuses(nested, 'product nested in WebPage scope');
++  });
++
++  it('refuses a page with no microdata and flags it as no data', () => {
++    const result = refuses(
++      '<html><body><h1>PlayStation 5 Pro</h1></body></html>',
++      'bare'
++    );
++    assert.strictEqual(result.noData, true);
++    assert.strictEqual(result.challenge, undefined);
++  });
++
++  it('does not take the breadcrumb name or JSON-LD of another page as the product', () => {
++    const wrongProduct = sonyPage({availability: IN_STOCK}).replace(
++      /<meta itemprop="name" content="[^"]*"\/>/,
++      ''
++    );
++    refuses(wrongProduct, 'product name meta missing');
++  });
++
++  it('refuses a redirect away from the exact URL, tolerating a trailing slash', () => {
++    const html = sonyPage({availability: IN_STOCK});
++    const moved = evaluateStrictPage(
++      {
++        html,
++        linkUrl: link.url,
++        maxPrice: MAX,
++        pageUrl:
++          'https://direct.playstation.com/en-us/buy-consoles/playstation5-digital',
++      },
++      link.strictOffer ?? {}
++    );
++    assert.strictEqual(moved.ok, false);
++    assert.strictEqual(moved.redirected, true);
++    assert.strictEqual(evaluate(html, MAX, `${SONY_URL}/`).ok, true);
++    assert.strictEqual(evaluate(html, MAX, `${SONY_URL}?x=1`).ok, true);
++  });
++
++  it('flags a challenge page for backoff and never alerts on it', () => {
++    const result = evaluate(CHALLENGE_PAGE);
++    assert.strictEqual(result.ok, false);
++    assert.strictEqual(result.challenge, true);
++    assert.strictEqual(result.reason, 'bot challenge page');
++  });
++
++  it('does not mistake a product page that loads a captcha script for a challenge', () => {
++    const html = sonyPage({
++      availability: IN_STOCK,
++      afterProduct: '<div class="g-recaptcha"></div>',
++    });
++    const result = evaluate(html);
++    assert.strictEqual(result.ok, true);
++    assert.strictEqual(result.challenge, undefined);
++    const oos = evaluate(
++      sonyPage({afterProduct: '<div class="g-recaptcha"></div>'})
++    );
++    assert.strictEqual(oos.challenge, undefined);
++  });
++});
+diff --git a/test/test-ps5-pro-stores.ts b/test/test-ps5-pro-stores.ts
+new file mode 100644
+index 0000000..87cecdc
+--- /dev/null
++++ b/test/test-ps5-pro-stores.ts
+@@ -0,0 +1,50 @@
++import * as assert from 'assert';
++import {Link, Store} from '../src/store/model';
++import {Amazon} from '../src/store/model/amazon';
++import {BestBuy} from '../src/store/model/bestbuy';
++import {Gamestop} from '../src/store/model/gamestop';
++import {PlayStation} from '../src/store/model/playstation';
++import {Target} from '../src/store/model/target';
++import {Walmart} from '../src/store/model/walmart';
++
++function ps5Pro(store: Store): Link[] {
++  return store.links.filter((link: Link) => link.series === 'sonyps5pro');
++}
++
++describe('PS5 Pro store links', () => {
++  const unverified: Array<[string, Store, string]> = [
++    [
++      'bestbuy',
++      BestBuy,
++      'https://www.bestbuy.com/product/sony-playstation-5-pro-console-2tb/6601524',
++    ],
++    ['amazon', Amazon, 'https://www.amazon.com/dp/B0FTMY4YZ2'],
++    ['target', Target, 'https://www.target.com/p/-/A-93620188'],
++    [
++      'walmart',
++      Walmart,
++      'https://www.walmart.com/ip/Sony-PlayStation-5-Pro-Console-PS5-Pro/18235967161',
++    ],
++  ];
++
++  for (const [name, store, url] of unverified) {
++    it(`${name} keeps its exact URL but is disabled and never alerts`, () => {
++      const links = ps5Pro(store);
++      assert.strictEqual(links.length, 1);
++      assert.strictEqual(links[0].url, url);
++      assert.match(links[0].disabledReason ?? '', /^unverified: /);
++      assert.strictEqual(links[0].strictOffer, undefined);
++      assert.strictEqual(links[0].cartUrl, undefined);
++    });
++  }
++
++  it('the two enabled stores have one strict link each and back off on 403/429/503', () => {
++    for (const store of [PlayStation, Gamestop]) {
++      const links = ps5Pro(store);
++      assert.strictEqual(links.length, 1);
++      assert.ok(links[0].strictOffer);
++      assert.strictEqual(links[0].disabledReason, undefined);
++      assert.deepStrictEqual(store.backoffStatusCodes, [403, 429, 503]);
++    }
++  });
++});
+diff --git a/test/test-strict-offer.ts b/test/test-strict-offer.ts
+new file mode 100644
+index 0000000..a284e12
+--- /dev/null
++++ b/test/test-strict-offer.ts
+@@ -0,0 +1,249 @@
++import * as assert from 'assert';
++import {StrictExpectation} from '../src/store/strict-offer';
++import {
++  effectiveCeiling,
++  evaluateStrictOffer,
++  parsePrice,
++} from '../src/store/strict-offer';
++
++const MAX = 899.99;
++
++function product(overrides: Record<string, unknown> = {}) {
++  return {
++    '@context': 'https://schema.org',
++    '@type': 'Product',
++    name: 'PlayStation®5 Pro Console',
++    sku: '416188',
++    offers: {
++      '@type': 'Offer',
++      price: '899.99',
++      priceCurrency: 'USD',
++      availability: 'https://schema.org/InStock',
++      itemCondition: 'https://schema.org/NewCondition',
++    },
++    ...overrides,
++  };
++}
++
++function offer(overrides: Record<string, unknown>) {
++  return product({
++    offers: {...(product().offers as object), ...overrides},
++  });
++}
++
++function check(
++  node: unknown,
++  expected: StrictExpectation = {},
++  maxPrice = MAX
++) {
++  return evaluateStrictOffer([JSON.stringify(node)], expected, maxPrice);
++}
++
++describe('strict offer', () => {
++  it('alerts for a new in-stock USD offer at the ceiling', () => {
++    const result = check(product());
++    assert.strictEqual(result.ok, true);
++    assert.strictEqual(result.price, 899.99);
++  });
++
++  it('accepts numeric and whole-dollar prices below the ceiling', () => {
++    assert.strictEqual(check(offer({price: 899})).ok, true);
++    assert.strictEqual(check(offer({price: 799.99})).ok, true);
++  });
++
++  it('rejects prices above the ceiling, even by one cent', () => {
++    assert.strictEqual(check(offer({price: '900.00'})).ok, false);
++    assert.strictEqual(check(offer({price: 900})).ok, false);
++    assert.strictEqual(check(offer({price: '899.995'})).ok, false);
++  });
++
++  it('never alerts on a missing or unparsable price', () => {
++    for (const price of [
++      undefined,
++      null,
++      '',
++      'TBD',
++      '$899.99',
++      '899,99',
++      '1,299.99',
++      '899.99 899.99',
++      '1e3',
++      '-1',
++      0,
++      -5,
++      Number.NaN,
++      '899.999',
++      '0',
++      '0.00',
++    ]) {
++      const result = check(offer({price}));
++      assert.strictEqual(result.ok, false, `price ${String(price)}`);
++    }
++  });
++
++  it('parses only plain decimal prices', () => {
++    assert.strictEqual(parsePrice('899.99'), 899.99);
++    assert.strictEqual(parsePrice(' 899 '), 899);
++    assert.strictEqual(parsePrice('$899.99'), null);
++    assert.strictEqual(parsePrice(undefined), null);
++  });
++
++  it('requires exactly schema.org InStock', () => {
++    assert.strictEqual(
++      check(offer({availability: 'http://schema.org/InStock'})).ok,
++      true
++    );
++    assert.strictEqual(check(offer({availability: 'InStock'})).ok, true);
++    for (const availability of [
++      'https://schema.org/OutOfStock',
++      'https://schema.org/SoldOut',
++      'https://schema.org/PreOrder',
++      'https://schema.org/BackOrder',
++      'https://schema.org/InStoreOnly',
++      'https://schema.org/LimitedAvailability',
++      'https://schema.org/OnlineOnly',
++      'https://schema.org/InStockElsewhere',
++      undefined,
++    ]) {
++      assert.strictEqual(check(offer({availability})).ok, false);
++    }
++  });
++
++  it('requires USD', () => {
++    assert.strictEqual(check(offer({priceCurrency: 'CAD'})).ok, false);
++    assert.strictEqual(check(offer({priceCurrency: undefined})).ok, false);
++  });
++
++  it('rejects a price ceiling that is unset, zero or not finite', () => {
++    for (const ceiling of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
++      assert.strictEqual(check(product(), {}, ceiling).ok, false);
++    }
++  });
++
++  it('rejects non-new conditions and accepts a missing condition', () => {
++    const used = offer({itemCondition: 'https://schema.org/UsedCondition'});
++    assert.strictEqual(check(used).ok, false);
++    const refurbished = offer({
++      itemCondition: 'https://schema.org/RefurbishedCondition',
++    });
++    assert.strictEqual(check(refurbished).ok, false);
++    assert.strictEqual(check(offer({itemCondition: undefined})).ok, true);
++  });
++
++  it('pins the SKU when one is expected', () => {
++    assert.strictEqual(check(product(), {sku: '416188'}).ok, true);
++    assert.strictEqual(check(product({sku: 416188}), {sku: '416188'}).ok, true);
++    const expected = {sku: '416188'};
++    assert.strictEqual(check(product({sku: '999999'}), expected).ok, false);
++    assert.strictEqual(check(product({sku: undefined}), expected).ok, false);
++  });
++
++  it('requires the expected first-party seller when one is set', () => {
++    const expected = {seller: 'Amazon.com'};
++    assert.strictEqual(check(product(), expected).ok, false);
++    assert.strictEqual(
++      check(offer({seller: {name: 'Some Marketplace Seller'}}), expected).ok,
++      false
++    );
++    assert.strictEqual(
++      check(offer({seller: {name: 'amazon.com '}}), expected).ok,
++      true
++    );
++    assert.strictEqual(check(offer({seller: 'Amazon.com'}), expected).ok, true);
++  });
++
++  it('only matches a PS5 Pro 2 TB standalone console', () => {
++    const names = [
++      'PlayStation 5 Console',
++      'PlayStation 5 Digital Edition',
++      'PlayStation 5 Pro Console Bundle',
++      'Refurbished PlayStation 5 Pro',
++      'PlayStation 5 Pro Console - Pre-Owned',
++      'PlayStation 5 Pro 1TB',
++      'DualSense Wireless Controller for PS5 Pro',
++      'Charging Station for PlayStation 5 Pro',
++      'PlayStation 5 Pro Console Cover',
++      undefined,
++    ];
++    for (const name of names) {
++      assert.strictEqual(check(product({name})).ok, false, String(name));
++    }
++
++    for (const name of [
++      'Sony PlayStation 5 Pro Console 2TB',
++      'PlayStation5 Pro Console',
++      'PS5 Pro Console - 2 TB',
++    ]) {
++      assert.strictEqual(check(product({name})).ok, true, name);
++    }
++  });
++
++  it('fails closed on ambiguous offers or products', () => {
++    const second = {...(product().offers as object), price: '799.99'};
++    assert.strictEqual(
++      check(product({offers: [product().offers, second]})).ok,
++      false
++    );
++    const same = product().offers;
++    assert.strictEqual(check(product({offers: [same, same]})).ok, true);
++    const twoProducts = [product(), product({offers: second})];
++    assert.strictEqual(check(twoProducts).ok, false);
++  });
++
++  it('reads nested offers and @graph, rejects bare aggregates', () => {
++    const aggregate = product({
++      offers: {'@type': 'AggregateOffer', offers: [product().offers]},
++    });
++    assert.strictEqual(check(aggregate).ok, true);
++    assert.strictEqual(check({'@graph': [aggregate]}).ok, true);
++    const lowOnly = product({
++      offers: {
++        '@type': 'AggregateOffer',
++        lowPrice: '599.99',
++        priceCurrency: 'USD',
++      },
++    });
++    assert.strictEqual(check(lowOnly).ok, false);
++  });
++
++  it('ignores malformed blocks and fails when there is no data', () => {
++    const blocks = ['{not json', '', JSON.stringify(product())];
++    assert.strictEqual(evaluateStrictOffer(blocks, {}, MAX).ok, true);
++    assert.strictEqual(evaluateStrictOffer([], {}, MAX).ok, false);
++    assert.strictEqual(evaluateStrictOffer(['{not json'], {}, MAX).ok, false);
++    assert.strictEqual(evaluateStrictOffer(['null', '42'], {}, MAX).ok, false);
++  });
++
++  it('selects the offer by offerSku when the product has no sku', () => {
++    const bare = (offers: unknown) => product({sku: undefined, offers});
++    const expected = {offerSku: '416188'};
++    const mine = {...(product().offers as object), sku: '416188'};
++    assert.strictEqual(check(bare(mine), expected).ok, true);
++    assert.strictEqual(check(bare({...mine, sku: '1'}), expected).ok, false);
++    assert.strictEqual(
++      check(bare({...mine, sku: undefined}), expected).ok,
++      false
++    );
++    const other = {...mine, sku: '2', price: '1.00'};
++    assert.strictEqual(check(bare([other, mine]), expected).ok, true);
++    const twin = {...mine, price: '1.00'};
++    assert.strictEqual(check(bare([mine, twin]), expected).ok, false);
++  });
++
++  it('requires an explicit NewCondition only when requireNew is set', () => {
++    const none = offer({itemCondition: undefined});
++    assert.strictEqual(check(none, {requireNew: true}).ok, false);
++    assert.strictEqual(check(product(), {requireNew: true}).ok, true);
++  });
++
++  it('applies priceCap on top of the configured ceiling', () => {
++    assert.strictEqual(effectiveCeiling(1200, 899.99), 899.99);
++    assert.strictEqual(effectiveCeiling(700, 899.99), 700);
++    assert.strictEqual(effectiveCeiling(1200), 1200);
++    assert.strictEqual(effectiveCeiling(0, 899.99), 0);
++    assert.strictEqual(effectiveCeiling(1200, Number.NaN), 0);
++    const dear = offer({price: '950.00'});
++    assert.strictEqual(check(dear, {priceCap: 899.99}, 1200).ok, false);
++    assert.strictEqual(check(dear, {}, 1200).ok, true);
++  });
++});
